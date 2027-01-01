@@ -2,6 +2,8 @@
 #include <mod/logger.h>
 
 #include <jni.h>
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/bitmap.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -68,8 +70,14 @@ static_assert(offsetof(FontDetails, style) == 0x34, "layout");
 static_assert(offsetof(FontDetails, drop) == 0x3e, "layout");
 static FontDetails* font;
 
-static int screenW() { return rsGlobal ? *(int*)(rsGlobal + 0x10) : 0; }
-static int screenH() { return rsGlobal ? *(int*)(rsGlobal + 0x14) : 0; }
+// RsGlobal: اول یه اشاره‌گره، پس جای عرض و ارتفاع تو ۳۲ و ۶۴ بیت فرق داره
+#ifdef __LP64__
+#define RS_WIDTH 0x10
+#else
+#define RS_WIDTH 0x0C
+#endif
+static int screenW() { return rsGlobal ? *(int*)(rsGlobal + RS_WIDTH) : 0; }
+static int screenH() { return rsGlobal ? *(int*)(rsGlobal + RS_WIDTH + 4) : 0; }
 
 // اندازه آیکون دکمه، همون فرمول خود بازی
 static float iconSize() { return font->style == 2 ? font->scaleY * 18.0f : font->scaleX * 40.0f; }
@@ -127,9 +135,45 @@ static u16string stripTokens(const u16string& s) {
     return o;
 }
 
+// فایل‌ها داخل APK تو assets/persian/ هستن
+#define ASSET_DIR "persian/"
+static AAssetManager* assets;
+static jobject javaAssets;
+
+static void initAssets() {
+    JNIEnv* env = aml->GetJNIEnvironment();
+    if (!env || env->PushLocalFrame(16) != 0) return;
+    jclass at = env->FindClass("android/app/ActivityThread");
+    jmethodID current = at ? env->GetStaticMethodID(at, "currentApplication", "()Landroid/app/Application;") : nullptr;
+    jobject app = current ? env->CallStaticObjectMethod(at, current) : nullptr;
+    if (app && !env->ExceptionCheck()) {
+        jmethodID get = env->GetMethodID(env->GetObjectClass(app), "getAssets", "()Landroid/content/res/AssetManager;");
+        jobject am = get ? env->CallObjectMethod(app, get) : nullptr;
+        if (am) {
+            javaAssets = env->NewGlobalRef(am);
+            assets = AAssetManager_fromJava(env, javaAssets);
+        }
+    }
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->PopLocalFrame(nullptr);
+    if (!assets) logger->Error("cannot open APK assets");
+}
+
+static bool readAsset(const string& name, std::vector<uint8_t>& out) {
+    if (!assets) return false;
+    AAsset* a = AAssetManager_open(assets, (ASSET_DIR + name).c_str(), AASSET_MODE_BUFFER);
+    if (!a) return false;
+    off_t n = AAsset_getLength(a);
+    out.resize(n > 0 ? n : 0);
+    bool ok = n > 0 && AAsset_read(a, out.data(), n) == n;
+    AAsset_close(a);
+    return ok;
+}
+
+// اگه فایلی تو پوشه دیتای بازی باشه اولویت داره (برای تست)، وگرنه از داخل APK
 static bool readFile(const string& path, std::vector<uint8_t>& out) {
     FILE* f = fopen(path.c_str(), "rb");
-    if (!f) return false;
+    if (!f) return readAsset(path.substr(path.find_last_of('/') + 1), out);
     fseek(f, 0, SEEK_END);
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -357,6 +401,11 @@ static bool loadTypeface(JNIEnv* env) {
         jmethodID m = env->GetStaticMethodID(tf, "createFromFile", "(Ljava/lang/String;)Landroid/graphics/Typeface;");
         t = env->CallStaticObjectMethod(tf, m, env->NewStringUTF(path.c_str()));
         jfail(env);
+    }
+    if (!t && assets) {
+        jmethodID m = env->GetStaticMethodID(tf, "createFromAsset", "(Landroid/content/res/AssetManager;Ljava/lang/String;)Landroid/graphics/Typeface;");
+        t = env->CallStaticObjectMethod(tf, m, javaAssets, env->NewStringUTF(ASSET_DIR "fa.ttf"));
+        if (jfail(env)) t = nullptr;
     }
     if (!t) {
         logger->Info("fa.ttf not found, using default font");
@@ -842,6 +891,8 @@ ON_MOD_LOAD()
     if (missing) return;
     RenderStateSet = reinterpret_cast<int (*)(int, void*)>(aml->GetSym(lib, "_Z16RwRenderStateSet13RwRenderStatePv"));
     FindPlayerPed = reinterpret_cast<void* (*)()>(aml->GetSym(lib, "_Z13FindPlayerPedv"));
+
+    initAssets();
 
     std::vector<uint8_t> d;
     if (readFile(dataDir + "persian_size.txt", d)) {
