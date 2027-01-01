@@ -4,9 +4,11 @@
 #include <jni.h>
 #include <android/bitmap.h>
 #include <dlfcn.h>
-#include <sys/mman.h>
 #include <unistd.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
 #include <string.h>
 #include <stdio.h>
 #include <math.h>
@@ -18,11 +20,13 @@
 #include "logo_data.h"
 
 MYMOD(net.gta3.persian, GTA3 Persian, 1.0, user)
+NEEDGAME(com.rockstar.gta3)
 
 using std::string;
 using std::u16string;
 
-static const float ICON_SCALE = 1.6f;   // اندازه آیکون دکمه وسط متن
+static const float TEXT_SIZE = 17.0f;   // اندازه فونت = TEXT_SIZE × مقیاس عمودی بازی
+static float userScale = 1.0f;          // از فایل persian_size.txt خونده میشه
 static const uint32_t BOX_ALPHA = 160;  // تیرگی کادر زیرنویس
 
 struct CRect { float v[4]; };
@@ -32,7 +36,6 @@ struct RGB { uint8_t r, g, b; };
 static void  (*PrintString)(float, float, char16_t*);
 static void  (*GetTextRect)(CRect*, float, float, char16_t*);
 static int   (*GetNumberLines)(float, float, char16_t*);
-static float (*GetStringWidth)(char16_t*, bool);
 static void  (*SpriteDraw)(void*, const CRect*, const uint32_t*);
 static void  (*DrawRect)(const CRect*, const uint32_t*);
 static void* (*RasterCreate)(int, int, int, int);
@@ -40,14 +43,37 @@ static uint8_t* (*RasterLock)(void*, uint8_t, int);
 static void* (*RasterUnlock)(void*);
 static void* (*TextureCreate)(void*);
 static int   (*TextureDestroy)(void*);
+static int   (*RenderStateSet)(int, void*);
 static uint8_t* rsGlobal;
 static void* (*FindPlayerPed)();
-static const uint8_t* details; // CFont::Details
 
 // ---------- وضعیت فونت ----------
-static uint32_t color = 0xffffffff;
-static int orient = 1;              // 0 وسط، 1 چپ، 2 راست
-static float wrapX = 0, centreSize = 0, fontScale = 0;
+// CFont::Details بازی؛ مستقیم خونده میشه، پس لازم نیست تابع‌های Set رو هوک کنیم
+struct FontDetails {
+    uint32_t color;            // 0x00
+    float scaleX, scaleY;      // 0x04
+    float slant, slantX, slantY;
+    uint8_t justify, centre, right, background, bgOnlyText, prop, pad0[2]; // 0x18
+    float alphaFade;           // 0x20
+    uint32_t bgColor;          // 0x24
+    float wrapX, centreSize, rightWrap; // 0x28
+    int16_t style, pad1;       // 0x34
+    int32_t bank;              // 0x38
+    int16_t shadow;            // 0x3c
+    uint8_t drop[4];           // 0x3e
+};
+static_assert(offsetof(FontDetails, justify) == 0x18, "layout");
+static_assert(offsetof(FontDetails, wrapX) == 0x28, "layout");
+static_assert(offsetof(FontDetails, style) == 0x34, "layout");
+static_assert(offsetof(FontDetails, drop) == 0x3e, "layout");
+static FontDetails* font;
+
+static int screenW() { return rsGlobal ? *(int*)(rsGlobal + 0x10) : 0; }
+static int screenH() { return rsGlobal ? *(int*)(rsGlobal + 0x14) : 0; }
+
+// اندازه آیکون دکمه، همون فرمول خود بازی
+static float iconSize() { return font->style == 2 ? font->scaleY * 18.0f : font->scaleX * 40.0f; }
+
 static string dataDir;
 
 // ---------- متن ----------
@@ -118,20 +144,18 @@ typedef std::unordered_map<string, u16string> Gxt;
 
 static bool readGxt(const string& path, Gxt& out) {
     std::vector<uint8_t> d;
-    if (!readFile(path, d) || d.size() < 16 || memcmp(d.data(), "TKEY", 4)) return false;
-    auto u32 = [&](size_t o) -> uint32_t { uint32_t v; memcpy(&v, &d[o], 4); return v; };
-    size_t len = u32(4);
-    if (len > d.size() - 16 || memcmp(&d[8 + len], "TDAT", 4)) return false;
-    size_t data = 8 + len + 8;
-    for (size_t i = 0; i + 12 <= len; i += 12) {
-        size_t o = data + u32(8 + i);
-        string name((const char*)&d[12 + i], strnlen((const char*)&d[12 + i], 8));
+    if (!readFile(path, d) || d.size() < 16) return false;
+    auto u16 = [&](size_t o) -> uint32_t { return o + 2 <= d.size() ? d[o] | (d[o + 1] << 8) : 0; };
+    auto u32 = [&](size_t o) -> uint32_t { return u16(o) | (u16(o + 2) << 16); };
+    if (memcmp(&d[0], "TKEY", 4)) return false;
+    size_t keyBytes = u32(4);
+    size_t tdat = 8 + keyBytes;
+    if (tdat + 8 > d.size() || memcmp(&d[tdat], "TDAT", 4)) return false;
+    size_t data = tdat + 8;
+    for (size_t e = 8; e + 12 <= tdat; e += 12) {
+        string name((const char*)&d[e + 4], strnlen((const char*)&d[e + 4], 8));
         u16string s;
-        for (; o + 2 <= d.size(); o += 2) {
-            char16_t c = d[o] | (d[o + 1] << 8);
-            if (!c) break;
-            s += c;
-        }
+        for (size_t o = data + u32(e); u16(o); o += 2) s += (char16_t)u16(o);
         out[name] = s;
     }
     return true;
@@ -199,7 +223,7 @@ static u16string matchTemplate(const u16string& src) {
 
 static void loadTexts() {
     Gxt en, fa;
-    if (readGxt(dataDir + "english.gxt", en) && readGxt(dataDir + "persian.gxt", fa)) {
+    if ((readGxt(dataDir + "american.gxt", en) || readGxt(dataDir + "english.gxt", en)) && readGxt(dataDir + "persian.gxt", fa)) {
         for (auto& kv : en) {
             auto it = fa.find(kv.first);
             if (it == fa.end() || it->second.empty() || it->second == kv.second) continue;
@@ -208,7 +232,7 @@ static void loadTexts() {
                 if (!src.empty()) TR[src] = it->second;
             }
         }
-    } else logger->Error("cannot read english.gxt / persian.gxt in %s", dataDir.c_str());
+    } else logger->Error("cannot read american.gxt / persian.gxt in %s", dataDir.c_str());
 
     std::vector<uint8_t> d;
     if (readFile(dataDir + "persian.txt", d)) {
@@ -254,19 +278,22 @@ struct Span { int start, end; RGB color; };
 struct Widget { int start, end; u16string tag; };
 struct Parsed { u16string text; std::vector<Span> spans; std::vector<Widget> widgets; };
 
+// رنگ‌ها از CFont::ParseToken خود GTA III
 static bool tagColor(char16_t c, RGB& out) {
     switch (c) {
-        case 'r': out = {180, 25, 29}; return true;
-        case 'g': out = {54, 104, 44}; return true;
-        case 'b': out = {50, 60, 127}; return true;
-        case 'y': out = {226, 192, 99}; return true;
-        case 'p': out = {168, 110, 252}; return true;
-        case 'w': out = {225, 225, 225}; return true;
+        case 'b': out = {128, 167, 243}; return true;
+        case 'g': out = {95, 160, 106}; return true;
+        case 'h': out = {245, 245, 245}; return true;
         case 'l': out = {0, 0, 0}; return true;
+        case 'p': out = {168, 110, 252}; return true;
+        case 'r': out = {113, 43, 73}; return true;
+        case 'w': out = {175, 175, 175}; return true;
+        case 'y': out = {210, 196, 106}; return true;
     }
     return false;
 }
 
+// متن‌های داخل ~...~ رنگ یا خط جدیدن و ::...:: آیکون دکمه لمسی
 static Parsed parseTags(const u16string& s, RGB base, int iconSpaces) {
     Parsed out;
     RGB cur = base;
@@ -277,32 +304,25 @@ static Parsed parseTags(const u16string& s, RGB base, int iconSpaces) {
     };
     size_t i = 0, last = 0;
     while (i < s.size()) {
-        if (s[i] != '~') { i++; continue; }
-        size_t e = s.find(u'~', i + 1);
-        if (e == u16string::npos) break;
-        add(s.substr(last, i - last));
-        u16string name = s.substr(i + 1, e - i - 1);
-        size_t next = e + 1;
-        bool mWidget = (name == u"m" || name == u"M") && s.compare(next, 8, u"~widget_") == 0;
-        if (mWidget || name.compare(0, 7, u"widget_") == 0) {
-            size_t end = next;
-            if (mWidget) {
-                size_t we = s.find(u'~', next + 1);
-                end = we == u16string::npos ? s.size() : we + 1;
+        if (s[i] == '~') {
+            size_t e = s.find(u'~', i + 1);
+            if (e == u16string::npos) break;
+            add(s.substr(last, i - last));
+            if (e - i == 2) {
+                char16_t c = s[i + 1];
+                if (c == 'n' || c == 'N') add(u"\n");
+                else tagColor(c, cur);
             }
-            if (s.compare(end, 3, u"~m~") == 0) end += 3;
+            i = last = e + 1;
+        } else if (s.compare(i, 2, u"::") == 0) {
+            size_t e = s.find(u"::", i + 2);
+            if (e == u16string::npos) { i += 2; continue; }
+            add(s.substr(last, i - last));
             int start = (int)out.text.size();
             add(u16string(iconSpaces, (char16_t)0xa0));
-            out.widgets.push_back({start, (int)out.text.size(), s.substr(i, end - i)});
-            next = end;
-        } else if (name.size() == 1) {
-            char16_t c = name[0] | 0x20;
-            if (c == 'n') add(u"\n");
-            else if (c == 's') cur = base;
-            else if (c == 'h') cur = {(uint8_t)std::min(255, cur.r * 3 / 2), (uint8_t)std::min(255, cur.g * 3 / 2), (uint8_t)std::min(255, cur.b * 3 / 2)};
-            else tagColor(c, cur);
-        }
-        i = last = next;
+            out.widgets.push_back({start, (int)out.text.size(), s.substr(i, e + 2 - i)});
+            i = last = e + 2;
+        } else i++;
     }
     add(s.substr(last));
     return out;
@@ -379,17 +399,8 @@ static bool render(JNIEnv* env, const u16string& fa, int size, RGB base, int ali
     CHECK();
 
     // جای آیکون دکمه
-    float iconW = size * 1.4f;
-    size_t w0 = fa.find(u"~widget_");
-    if (w0 != u16string::npos) {
-        size_t w1 = fa.find(u'~', w0 + 1);
-        if (w1 != u16string::npos) {
-            u16string tag = fa.substr(w0, w1 - w0 + 1);
-            float w = GetStringWidth(&tag[0], false);
-            if (w > size * 0.5f && w < size * 4) iconW = w;
-        }
-    }
-    iconW *= ICON_SCALE;
+    float iconW = fa.find(u"::") != u16string::npos ? iconSize() : size;
+    if (!(iconW > 1)) iconW = size;
     float spaceW = env->CallFloatMethod(paint, measure, jstr(env, u"\u00a0"));
     CHECK();
     Parsed parsed = parseTags(fa, base, std::max(1, (int)ceilf(iconW / std::max(1.0f, spaceW))));
@@ -485,7 +496,7 @@ static bool render(JNIEnv* env, const u16string& fa, int size, RGB base, int ali
 
 static std::unordered_map<u16string, Entry> cache;
 
-struct Prepared { Entry* e; int size, align, scW, scH; uint32_t tint; };
+struct Prepared { Entry* e; int size, align, scW, scH; uint32_t tint; float icon; };
 
 // تگ رنگ داره؟ اگه نه، متن سفید ساخته میشه و موقع کشیدن رنگ می‌خوره
 static bool hasColorTag(const u16string& s) {
@@ -493,15 +504,16 @@ static bool hasColorTag(const u16string& s) {
         if (s[i] != '~') continue;
         size_t e = s.find(u'~', i + 1);
         if (e == u16string::npos) break;
-        if (e - i == 2 && (s[i + 1] | 0x20) != 'n') return true;
+        RGB unused;
+        if (e - i == 2 && tagColor(s[i + 1], unused)) return true;
         i = e;
     }
     return false;
 }
 
-static u16string cacheKey(int size, uint32_t rgb, int align, int maxW, const u16string& text) {
+static u16string cacheKey(int size, uint32_t rgb, int align, int maxW, int icon, const u16string& text) {
     char head[64];
-    snprintf(head, sizeof(head), "%d,%06x,%d,%d|", size, rgb, align, maxW);
+    snprintf(head, sizeof(head), "%d,%06x,%d,%d,%d|", size, rgb, align, maxW, icon);
     u16string key;
     for (const char* c = head; *c; c++) key += (char16_t)*c;
     return key + text;
@@ -521,41 +533,49 @@ static void trimCache() {
 }
 
 static bool prepare(float x, const Hit& hit, Prepared& p) {
-    // وضعیت فونت مستقیم از خود بازی خونده میشه
-    color = *(const uint32_t*)details;
-    fontScale = *(const float*)(details + 8);
-    orient = details[0x19] ? 0 : details[0x1a] ? 2 : 1;
-    wrapX = *(const float*)(details + 0x28);
-    centreSize = *(const float*)(details + 0x2c);
-    p.size = std::max(16, (int)lroundf(18.0f * fontScale));
-    p.scW = rsGlobal ? *(int*)(rsGlobal + 4) : 0;
-    p.scH = rsGlobal ? *(int*)(rsGlobal + 8) : 0;
-    p.align = orient;
+    float size = font->scaleY * TEXT_SIZE * userScale;
+    p.size = size > 16 ? std::min(200, (int)lroundf(size)) : 16;
+    p.scW = screenW();
+    p.scH = screenH();
+    p.align = font->centre ? 0 : font->right ? 2 : 1;
+    p.icon = iconSize();
 
     int maxW = 1600;
     if (p.scW > 0) {
-        float w = orient == 0 ? centreSize : wrapX - x;
-        if (!(w > p.size * 6 && w <= p.scW)) w = orient == 0 ? p.scW * 0.8f : orient == 2 ? x : p.scW - x;
+        float w = p.align == 0 ? font->centreSize : p.align == 2 ? x - font->rightWrap : font->wrapX - x;
+        if (!(w > p.size * 6 && w <= p.scW)) w = p.align == 0 ? p.scW * 0.8f : p.align == 2 ? x : p.scW - x;
         maxW = (int)lroundf(std::max(p.size * 6.0f, std::min(w, (float)(p.scW - p.size))));
     }
-    bool colored = hasColorTag(hit.fa);
-    uint32_t rgb = colored ? color & 0xffffff : 0xffffff;
-    p.tint = colored ? 0xffffff : color & 0xffffff;
+    uint32_t color = font->color & 0xffffff;
+    // متن مشکی (سایه) تگ رنگ رو نادیده می‌گیره، مثل خود بازی
+    bool colored = color != 0 && hasColorTag(hit.fa);
+    uint32_t rgb = colored ? color : 0xffffff;
+    p.tint = colored ? 0xffffff : color;
     RGB base = {(uint8_t)rgb, (uint8_t)(rgb >> 8), (uint8_t)(rgb >> 16)};
+    int icon = hit.fa.find(u"::") != u16string::npos ? (int)p.icon : 0;
 
     static uint32_t tick = 0;
     // متنی که تو یه خط جا شده، با هر عرضی که توش جا بشه همونه
-    u16string shortKey = cacheKey(p.size, rgb, p.align, 0, hit.fa);
+    u16string shortKey = cacheKey(p.size, rgb, p.align, 0, icon, hit.fa);
     auto it = cache.find(shortKey);
     if (it == cache.end() || it->second.textW > maxW) {
-        u16string key = cacheKey(p.size, rgb, p.align, maxW, hit.fa);
+        u16string key = cacheKey(p.size, rgb, p.align, maxW, icon, hit.fa);
         it = cache.find(key);
         if (it == cache.end()) {
             trimCache();
             JNIEnv* env = aml->GetJNIEnvironment();
             if (!env || env->PushLocalFrame(64) != 0) return false;
             Entry e{};
-            bool ok = render(env, hit.fa, p.size, base, p.align, maxW, e);
+            // متن مشکی: تگ‌های رنگ حذف میشن تا سایه رنگی نشه
+            u16string text = hit.fa;
+            if (color == 0) {
+                for (size_t i = 0; i + 2 < text.size();) {
+                    RGB unused;
+                    if (text[i] == '~' && text[i + 2] == '~' && tagColor(text[i + 1], unused)) text.erase(i, 3);
+                    else i++;
+                }
+            }
+            bool ok = render(env, text, p.size, base, p.align, maxW, e);
             env->PopLocalFrame(nullptr);
             if (!ok) { failed = true; logger->Error("render failed, Persian text disabled"); return false; }
             it = cache.emplace(e.wrapped ? key : shortKey, e).first;
@@ -579,6 +599,10 @@ static void place(float x, float y, const Prepared& p, float& left, float& top) 
 }
 
 static void draw(Entry& e, float left, float top, uint32_t packed) {
+    if (RenderStateSet) {
+        RenderStateSet(12, (void*)1); // vertex alpha
+        RenderStateSet(9, (void*)2);  // linear filter
+    }
     CRect r = {{left, top, left + e.w, top + e.h}};
     void* sprite = e.sprite; // CSprite2d = یه اشاره‌گر تکسچر
     SpriteDraw(&sprite, &r, &packed);
@@ -664,20 +688,24 @@ static bool loadLogo(JNIEnv* env) {
     return logo.texture != nullptr;
 }
 
-// نوشته پایین منوی اصلی (کاشی انتخاب‌شده)
-static bool isMenuLabel(float y, const char16_t* raw, const Hit* hit, int scH) {
-    if (scH <= 0 || y < scH * 0.75f) return false;
-    if (hit && hit->fa.find(u"ادامه") == 0 && hit->fa.size() <= 8) return true;
+// وقتی یکی از گزینه‌های منوی اصلی کشیده میشه، لوگو هم کشیده میشه
+static bool isMenuLabel(const char16_t* raw) {
     u16string src = stripTokens(raw);
     for (char16_t& c : src) if (c >= 'A' && c <= 'Z') c += 32;
-    static const char16_t* labels[] = { u"resume", u"continue", u"start game", u"new game", u"load game",
-                                        u"settings", u"options", u"stats", u"social club", u"info" };
+    static const char16_t* labels[] = { u"resume", u"new game", u"start game", u"load game", u"options", u"settings" };
     for (const char16_t* l : labels) if (src == l) return true;
     return false;
 }
 
 static void drawLogo(int scH) {
-    if (logoFailed) return;
+    if (logoFailed || scH <= 0) return;
+    // چند گزینه منو تو یه فریم کشیده میشن؛ لوگو فقط یه بار
+    static int64_t last;
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+    if (now - last < 8) return;
+    last = now;
     if (!logo.texture || creditScH != scH) {
         JNIEnv* env = aml->GetJNIEnvironment();
         if (!env || env->PushLocalFrame(64) != 0) return;
@@ -693,8 +721,7 @@ static void drawLogo(int scH) {
         creditScH = scH;
     }
 
-    color = *(const uint32_t*)details;
-    uint32_t alpha = color & 0xff000000;
+    uint32_t alpha = font->color & 0xff000000;
     float k = scH * LOGO_HEIGHT / logo.h;
     float left = scH * LOGO_LEFT;
     float top = scH * (1.0f - LOGO_BOTTOM - LOGO_HEIGHT);
@@ -709,46 +736,50 @@ static void drawLogo(int scH) {
     draw(credit, cl - 4, ct - 4, white);
 }
 
-// رتبه مسابقه (1ST, 2ND, ...) که بالای زمان رکورد نوشته میشه
-static const float RANK_LIFT = 0.35f;  // چقدر بالا بره (نسبت به اندازه فونت)
-static bool isRank(const char16_t* raw) {
-    u16string src = stripTokens(raw);
-    size_t n = 0;
-    while (n < src.size() && src[n] >= '0' && src[n] <= '9') n++;
-    if (n == 0 || n > 2) return false;
-    u16string end = src.substr(n);
-    return end == u"ST" || end == u"ND" || end == u"RD" || end == u"TH";
+// ---------- هوک‌ها ----------
+// آیکون‌های ::X:: رو خود بازی می‌کشه
+static void drawIcons(const std::vector<Icon>& icons, float left, float top, const Prepared& p) {
+    FontDetails saved = *font;
+    font->centre = font->right = font->justify = font->background = 0;
+    font->wrapX = 100000.0f;
+    float lift = (p.icon - p.size * 1.2f) / 2 + 2;
+    for (const Icon& g : icons) {
+        u16string tag = g.tag;
+        PrintString(left + g.x, top + g.y - lift, &tag[0]);
+    }
+    *font = saved;
 }
 
-// ---------- هوک‌ها ----------
 static void HookPrintString(float x, float y, char16_t* s) {
+    if (!s || !*s || *s == '*') { PrintString(x, y, s); return; }
+    if (isMenuLabel(s) && !(FindPlayerPed && FindPlayerPed())) drawLogo(screenH());
     const Hit* hit = failed ? nullptr : lookup(s);
-    int scH = rsGlobal ? *(int*)(rsGlobal + 8) : 0;
-    if (s && *s) {
-        if (isMenuLabel(y, s, hit, scH)) {
-            bool inGame = FindPlayerPed && FindPlayerPed() != nullptr;
-            if (!inGame) drawLogo(scH);
-        }
-    }
     Prepared p;
     if (!hit || !prepare(x, *hit, p)) { PrintString(x, y, s); return; }
     float left, top;
     place(x, y, p, left, top);
-    if (p.align == 2 && isRank(s)) top -= roundf(p.size * RANK_LIFT); // تا به زمان زیرش نچسبه
     Entry& e = *p.e;
+    uint32_t color = font->color;
     uint32_t alpha = color & 0xff000000;
-    if (p.align == 0 && p.scH > 0 && top > p.scH * 0.6f) {
-        CRect box = {{left - p.size * 0.4f, top - p.size * 0.1f,
-                      left + e.textW + p.size * 0.4f, top + e.textH + p.size * 0.1f}};
+    CRect box = {{left - p.size * 0.4f, top - p.size * 0.1f,
+                  left + e.textW + p.size * 0.4f, top + e.textH + p.size * 0.1f}};
+    if (font->background) {
+        uint32_t bg = font->bgColor;
+        DrawRect(&box, &bg);
+    } else if ((color & 0xffffff) && p.align == 0 && p.scH > 0 && top > p.scH * 0.6f
+               && FindPlayerPed && FindPlayerPed()) { // کادر زیرنویس
         uint32_t black = BOX_ALPHA << 24;
         DrawRect(&box, &black);
     }
-    draw(e, left - 4 + 2, top - 4 + 2, alpha);
+    if (font->shadow) {
+        uint32_t drop = alpha | font->drop[0] | (font->drop[1] << 8) | (font->drop[2] << 16);
+        draw(e, left - 4 + font->shadow, top - 4 + font->shadow, drop);
+    }
     draw(e, left - 4, top - 4, alpha | p.tint);
 
-    if (!e.icons.empty()) { // آیکون‌ها رو خود بازی می‌کشه
-        std::vector<Icon> icons = e.icons;
-        for (Icon& g : icons) PrintString(left + g.x, top + g.y, &g.tag[0]);
+    if (!e.icons.empty() && (color & 0xffffff)) {
+        std::vector<Icon> icons = e.icons; // کپی، چون PrintString دوباره وارد هوک میشه
+        drawIcons(icons, left, top, p);
     }
 }
 
@@ -768,11 +799,13 @@ static void HookGetTextRect(CRect* out, float x, float y, char16_t* s) {
     v[2] = std::max(v[2], left + p.e->textW + pad);
 }
 
+// بازی ارتفاع هر خط رو 18 × مقیاس حساب می‌کنه
 static int HookGetNumberLines(float x, float y, char16_t* s) {
     const Hit* hit = failed ? nullptr : lookup(s);
     Prepared p;
     if (!hit || !prepare(x, *hit, p)) return GetNumberLines(x, y, s);
-    return std::max(1, (int)ceilf(p.e->textH / p.size - 0.3f));
+    float line = std::max(1.0f, font->scaleY * 18.0f);
+    return std::max(1, (int)ceilf(p.e->textH / line - 0.3f));
 }
 
 static void* lib;
@@ -797,8 +830,7 @@ ON_MOD_LOAD()
     sym(aPrint, "_ZN5CFont11PrintStringEffPt");
     sym(aRect, "_ZN5CFont11GetTextRectEP5CRectffPt");
     sym(aLines, "_ZN5CFont14GetNumberLinesEffPt");
-    sym(details, "_ZN5CFont7DetailsE");
-    sym(GetStringWidth, "_ZN5CFont14GetStringWidthEPtb");
+    sym(font, "_ZN5CFont7DetailsE");
     sym(SpriteDraw, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA");
     sym(DrawRect, "_ZN9CSprite2d8DrawRectERK5CRectRK5CRGBA");
     sym(RasterCreate, "_Z14RwRasterCreateiiii");
@@ -806,10 +838,16 @@ ON_MOD_LOAD()
     sym(RasterUnlock, "_Z14RwRasterUnlockP8RwRaster");
     sym(TextureCreate, "_Z15RwTextureCreateP8RwRaster");
     sym(TextureDestroy, "_Z16RwTextureDestroyP9RwTexture");
-    rsGlobal = (uint8_t*)aml->GetSym(lib, "RsGlobal");
+    sym(rsGlobal, "RsGlobal");
     if (missing) return;
+    RenderStateSet = reinterpret_cast<int (*)(int, void*)>(aml->GetSym(lib, "_Z16RwRenderStateSet13RwRenderStatePv"));
     FindPlayerPed = reinterpret_cast<void* (*)()>(aml->GetSym(lib, "_Z13FindPlayerPedv"));
 
+    std::vector<uint8_t> d;
+    if (readFile(dataDir + "persian_size.txt", d)) {
+        float v = strtof(string(d.begin(), d.end()).c_str(), nullptr);
+        if (v > 0.3f && v < 3.0f) userScale = v;
+    }
     loadTexts();
 
     aml->Hook(aRect, (void*)HookGetTextRect, (void**)&GetTextRect);
