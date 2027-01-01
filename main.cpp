@@ -799,7 +799,14 @@ static void drawIcons(const std::vector<Icon>& icons, float left, float top, con
     *font = saved;
 }
 
+// زیرنویس رو CHud چاپ می‌کنه؛ متن‌های منو از جای دیگه میان
+static bool fromHud(void* caller) {
+    Dl_info info;
+    return dladdr((char*)caller - 2, &info) && info.dli_sname && strstr(info.dli_sname, "4CHud");
+}
+
 static void HookPrintString(float x, float y, char16_t* s) {
+    void* caller = __builtin_return_address(0);
     if (!s || !*s || *s == '*') { PrintString(x, y, s); return; }
     if (isMenuLabel(s) && !(FindPlayerPed && FindPlayerPed())) drawLogo(screenH());
     const Hit* hit = failed ? nullptr : lookup(s);
@@ -816,7 +823,7 @@ static void HookPrintString(float x, float y, char16_t* s) {
         uint32_t bg = font->bgColor;
         DrawRect(&box, &bg);
     } else if ((color & 0xffffff) && p.align == 0 && p.scH > 0 && top > p.scH * 0.6f
-               && FindPlayerPed && FindPlayerPed()) { // کادر زیرنویس
+               && fromHud(caller)) { // کادر زیرنویس
         uint32_t black = BOX_ALPHA << 24;
         DrawRect(&box, &black);
     }
