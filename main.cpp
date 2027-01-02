@@ -643,7 +643,10 @@ static void place(float x, float y, const Prepared& p, float& left, float& top) 
     if (p.scW > 0) {
         float m = roundf(p.size * 0.2f);
         left = std::max(m, std::min(left, p.scW - p.e->textW - m));
-        top = std::min(y, p.scH - p.e->textH - m);
+        // فقط زیرنویس چندخطی بالا کشیده میشه؛ ردیف‌های زیر صفحه تو لیست‌های
+        // اسکرولی باید سر جای خودشون بمونن وگرنه روی هم جمع میشن
+        if (p.align == 0 && y < p.scH && p.e->textH > p.size * 1.8f)
+            top = std::min(y, p.scH - p.e->textH - m);
     }
 }
 
@@ -808,7 +811,7 @@ static bool fromHud(void* caller) {
 static void HookPrintString(float x, float y, char16_t* s) {
     void* caller = __builtin_return_address(0);
     if (!s || !*s || *s == '*') { PrintString(x, y, s); return; }
-    if (isMenuLabel(s) && !(FindPlayerPed && FindPlayerPed())) drawLogo(screenH());
+    if (font->centre && isMenuLabel(s) && !(FindPlayerPed && FindPlayerPed())) drawLogo(screenH());
     const Hit* hit = failed ? nullptr : lookup(s);
     Prepared p;
     if (!hit || !prepare(x, *hit, p)) { PrintString(x, y, s); return; }
