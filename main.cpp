@@ -376,7 +376,7 @@ static Parsed parseTags(const u16string& s, RGB base, int iconSpaces) {
 static jint argb(RGB c) { return (jint)(0xff000000u | (c.r << 16) | (c.g << 8) | c.b); }
 
 struct Icon { float x, y; u16string tag; };
-struct Entry { void* sprite; void* texture; int w, h; float textW, textH; std::vector<Icon> icons; uint32_t used; bool wrapped; };
+struct Entry { void* sprite; void* texture; int w, h; float textW, textH; std::vector<Icon> icons; uint32_t used; bool wrapped; int lines; };
 
 static jobject typeface;
 static bool failed;
@@ -539,6 +539,7 @@ static bool render(JNIEnv* env, const u16string& fa, int size, RGB base, int ali
     out.sprite = out.texture;
     out.w = w; out.h = h;
     out.textW = (float)layoutW; out.textH = (float)textH;
+    out.lines = env->CallIntMethod(layout, lineCount);
     out.wrapped = (int)ceilf(dw) + 2 > maxW;
     return true;
 }
@@ -858,13 +859,13 @@ static void HookGetTextRect(CRect* out, float x, float y, char16_t* s) {
     v[2] = std::max(v[2], left + p.e->textW + pad);
 }
 
-// بازی ارتفاع هر خط رو 18 × مقیاس حساب می‌کنه
+// منو فاصله ردیف‌ها رو از همین عدد حساب می‌کنه، پس تعداد واقعی خط‌ها برگردونده میشه
+// (تخمین از روی ارتفاع غلطه چون خط فارسی بلندتره)
 static int HookGetNumberLines(float x, float y, char16_t* s) {
     const Hit* hit = failed ? nullptr : lookup(s);
     Prepared p;
     if (!hit || !prepare(x, *hit, p)) return GetNumberLines(x, y, s);
-    float line = std::max(1.0f, font->scaleY * 18.0f);
-    return std::max(1, (int)ceilf(p.e->textH / line - 0.3f));
+    return std::max(1, p.e->lines);
 }
 
 static void* lib;
